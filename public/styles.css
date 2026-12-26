@@ -810,6 +810,7 @@ body {
   background: var(--emerald-soft);
   color: var(--emerald-text);
   border: 1px solid rgba(16, 185, 129, 0.34);
+  white-space: nowrap;
 }
 
 .roi-delta-pill.is-warning {
@@ -1042,6 +1043,7 @@ body {
   font-family: 'Cormorant Garamond', Georgia, serif;
   font-size: 28px;
   font-weight: 700;
+  font-variant-numeric: lining-nums tabular-nums;
   color: #ffffff;
   line-height: 1.1;
 }

@@ -20,6 +20,7 @@ import {
   setIdempotencyCacheEntry,
   submitClothsyTryOn,
   validateClothsyUrl,
+  validatePublicHttpsImageUrl,
 } from '../server/clothsy_client.mjs';
 import {
   MAX_BODY_BYTES,
@@ -244,6 +245,145 @@ test('HTTP server E2E: catalog, fit eval, tryon consent & idempotency cache hit,
     }
   } finally {
     server.close();
+  }
+});
+
+test('regression: prototype fitPreference guard, public HTTPS image URL validation, and live/fallback cache isolation', async () => {
+  // 1. Prototype property fitPreference: "constructor" never poisons telemetry with NaN
+  const safeFit = await evaluateGarmentFit({
+    garmentId: 'trench-atelier-01',
+    profile: { fitPreference: 'constructor' },
+  });
+  assert.equal(safeFit.profile.fitPreference, 'regular');
+  for (const z of safeFit.activeEval.zones) {
+    assert.ok(Number.isFinite(z.targetEaseCm) && Number.isFinite(z.deltaCm));
+  }
+
+  // 2. Public HTTPS image URL validator rejects private, loopback, link-local, creds, and bare schemes
+  for (const badUrl of [
+    'https://',
+    'http://cdn.example.com/a.jpg',
+    'https://user:pass@cdn.example.com/a.jpg',
+    'https://127.0.0.1/a.jpg',
+    'https://169.254.169.254/latest/meta-data',
+    'https://10.0.0.5/internal.jpg',
+    'https://192.168.1.10/local.jpg',
+    'https://localhost/test.jpg',
+  ]) {
+    assert.throws(() => validatePublicHttpsImageUrl(badUrl), `Expected rejection for ${badUrl}`);
+  }
+  assert.equal(validatePublicHttpsImageUrl('https://cdn.example.com/look.jpg'), 'https://cdn.example.com/look.jpg');
+
+  // 3. Preview cache never masks live Clothsy call, and transient fallback errors are NOT cached
+  let failOnce = true;
+  let liveCalls = 0;
+  const mockClothsy = http.createServer((req, res) => {
+    if (req.url === '/api/v1/tryons') {
+      liveCalls += 1;
+      if (failOnce) {
+        failOnce = false;
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'temporary outage' }));
+        return;
+      }
+      res.writeHead(202, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'tryon_live_ok', status: 'pending', resultUrl: 'https://cdn.example.com/out.png' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockClothsy.listen(0, '127.0.0.1', r));
+  const mockPort = mockClothsy.address().port;
+
+  clearIdempotencyCache();
+  const appServer = createAppServer({
+    env: {},
+    clothsyBaseUrl: `http://127.0.0.1:${mockPort}/api/v1`,
+    allowLoopback: true,
+  });
+  await new Promise((r) => appServer.listen(0, '127.0.0.1', r));
+  const port = appServer.address().port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Reject prototype fitPreference & bad image URLs via HTTP 400
+    const badPrefRes = await fetch(`${base}/api/fit/evaluate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ garmentId: 'trench-atelier-01', profile: { fitPreference: 'constructor' } }),
+    });
+    assert.equal(badPrefRes.status, 400);
+
+    const badImgRes = await fetch(`${base}/api/tryon/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        garmentId: 'trench-atelier-01',
+        userConsent: true,
+        shopperImageUrl: 'https://169.254.169.254/latest',
+      }),
+    });
+    assert.equal(badImgRes.status, 400);
+
+    // Cross-origin GET /api/clothsy/account -> 403
+    const crossAcct = await fetch(`${base}/api/clothsy/account`, {
+      headers: { origin: 'https://evil.example' },
+    });
+    assert.equal(crossAcct.status, 403);
+
+    const payload = {
+      garmentId: 'trench-atelier-01',
+      swatchId: 'camel',
+      selectedSize: 'M',
+      userConsent: true,
+      shopperImageUrl: 'https://cdn.example.com/shopper.jpg',
+      garmentImageUrl: 'https://cdn.example.com/trench.jpg',
+    };
+
+    // Call A: zero-key preview -> studio_preview cached under preview:*
+    const p1 = await (await fetch(`${base}/api/tryon/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })).json();
+    assert.equal(p1.mode, 'studio_preview');
+    assert.equal(liveCalls, 0);
+
+    // Call B: live key with same payload -> NOT masked by preview cache, hits 503 -> studio_fallback (NOT cached!)
+    const l1 = await (await fetch(`${base}/api/tryon/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-clothsy-key': 'live-test-key-12345' },
+      body: JSON.stringify(payload),
+    })).json();
+    assert.equal(l1.mode, 'studio_fallback');
+    assert.equal(l1.cacheHit, false);
+    assert.equal(liveCalls, 1);
+
+    // Call C: retry with live key -> succeeds with live_clothsy (proving transient 503 wasn't cached!)
+    const l2 = await (await fetch(`${base}/api/tryon/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-clothsy-key': 'live-test-key-12345' },
+      body: JSON.stringify(payload),
+    })).json();
+    assert.equal(l2.mode, 'live_clothsy');
+    assert.equal(l2.cacheHit, false);
+    assert.equal(l2.jobId, 'tryon_live_ok');
+    assert.equal(liveCalls, 2);
+
+    // Call D: duplicate live call -> cacheHit: true (0 extra credits, liveCalls stays 2!)
+    const l3 = await (await fetch(`${base}/api/tryon/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-clothsy-key': 'live-test-key-12345' },
+      body: JSON.stringify(payload),
+    })).json();
+    assert.equal(l3.mode, 'live_clothsy');
+    assert.equal(l3.cacheHit, true);
+    assert.equal(l3.creditsCharged, 0);
+    assert.equal(liveCalls, 2);
+  } finally {
+    appServer.close();
+    mockClothsy.close();
   }
 });
 

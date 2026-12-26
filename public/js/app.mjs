@@ -168,7 +168,7 @@ function renderFitEvaluation(fit) {
   if (fit.predictedReturnPct > fit.baselineReturnPct) {
     const excess = (fit.predictedReturnPct - fit.baselineReturnPct).toFixed(1);
     deltaEl.className = 'roi-delta-pill is-warning mono';
-    deltaEl.textContent = `+${excess} pts risk · Try Size ${fit.recommendedSize}`;
+    deltaEl.textContent = `+${excess} pts · Try Size ${fit.recommendedSize}`;
   } else {
     deltaEl.className = 'roi-delta-pill mono';
     deltaEl.textContent = `-${fit.returnReductionPts} pts return-rate reduction`;
@@ -522,7 +522,10 @@ function wireEvents() {
   $('checkAccountBtn').addEventListener('click', checkClothsyAccount);
   $('clothsyKeyInput').addEventListener('input', (e) => {
     state.sessionClothsyKey = e.target.value.trim();
+    state.lastTryonReceipt = null;
   });
+  $('shopperUrlInput').addEventListener('input', () => { state.lastTryonReceipt = null; });
+  $('garmentUrlInput').addEventListener('input', () => { state.lastTryonReceipt = null; });
 
   for (const id of ['roiOrders', 'roiAov', 'roiHandle']) {
     $(id).addEventListener('input', renderRoiCalculator);

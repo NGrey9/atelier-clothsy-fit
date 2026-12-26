@@ -52,6 +52,43 @@ export function resolveClothsyKey(headerKey, env = process.env) {
   return null;
 }
 
+function isPrivateOrLocalHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) {
+    return true;
+  }
+  const m172 = h.match(/^172\.(\d{1,3})\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(fe80|fc|fd|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/i.test(h)) return true;
+  return false;
+}
+
+/** Validate a public HTTPS image URL (rejects credentials, non-HTTPS, loopback, link-local, and RFC1918 private hosts). */
+export function validatePublicHttpsImageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0 || rawUrl.length > 2048) {
+    throw new Error('Image URL must be a non-empty HTTPS string');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Image URL is malformed');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Image URL must strictly use HTTPS');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Image URL must not contain embedded credentials');
+  }
+  if (!parsed.hostname || !parsed.hostname.includes('.') || isPrivateOrLocalHost(parsed.hostname)) {
+    throw new Error('Image URL host must be a public domain');
+  }
+  return parsed.toString();
+}
+
 export function validateClothsyUrl(rawUrl, { allowLoopback = false } = {}) {
   let parsed;
   try {
@@ -184,11 +221,18 @@ export async function submitClothsyTryOn({
     throw new Error('Clothsy Try-On returned non-JSON response');
   }
 
+  let safeResultUrl = null;
+  if (typeof data?.resultUrl === 'string' && data.resultUrl.trim().length > 0) {
+    try {
+      safeResultUrl = validatePublicHttpsImageUrl(data.resultUrl);
+    } catch {
+      safeResultUrl = null;
+    }
+  }
+
   return {
     jobId: String(data?.id ?? `tryon_${String(idempotencyKey).slice(5, 17)}`),
     status: String(data?.status ?? 'pending'),
-    resultUrl: typeof data?.resultUrl === 'string' && data.resultUrl.startsWith('https://')
-      ? data.resultUrl
-      : null,
+    resultUrl: safeResultUrl,
   };
 }

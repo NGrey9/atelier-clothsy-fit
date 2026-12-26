@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { CAPSULE_GARMENTS, SIZES, STUDIO_LIGHTING } from '../public/engine/catalog.mjs';
 import {
+  FIT_PREFERENCES,
   buildStylingSpecMarkdown,
   computeReturnRoi,
   evaluateGarmentFit,
@@ -24,6 +25,7 @@ import {
   resolveClothsyKey,
   setIdempotencyCacheEntry,
   submitClothsyTryOn,
+  validatePublicHttpsImageUrl,
 } from './clothsy_client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -182,6 +184,11 @@ function validateFitBody(body) {
         return { error: `profile.${field} must be a finite number` };
       }
     }
+    if (body.profile.fitPreference !== undefined) {
+      if (typeof body.profile.fitPreference !== 'string' || !Object.hasOwn(FIT_PREFERENCES, body.profile.fitPreference)) {
+        return { error: `profile.fitPreference must be one of: ${Object.keys(FIT_PREFERENCES).join(', ')}` };
+      }
+    }
     out.profile = body.profile;
   }
   if (body.shopperRef !== undefined) {
@@ -266,6 +273,15 @@ export function createAppServer({ env = process.env, clothsyBaseUrl = CLOTHSY_DE
     }
 
     if (pathname === '/api/clothsy/account' && method === 'GET') {
+      if (req.headers.origin !== undefined) {
+        let originHost = '';
+        try { originHost = new URL(String(req.headers.origin)).host.toLowerCase(); } catch { originHost = ''; }
+        const reqHost = String(req.headers.host || '').toLowerCase();
+        if (!originHost || !reqHost || originHost !== reqHost) {
+          writeJson(res, 403, { error: 'Cross-origin account check rejected' });
+          return;
+        }
+      }
       const headerKey = typeof req.headers['x-clothsy-key'] === 'string' ? req.headers['x-clothsy-key'] : null;
       const apiKey = resolveClothsyKey(headerKey, env);
       if (!apiKey) {
@@ -320,17 +336,39 @@ export function createAppServer({ env = process.env, clothsyBaseUrl = CLOTHSY_DE
         writeJson(res, 400, { error: check.error });
         return;
       }
-      const shopperImageUrl = typeof parsed.data.shopperImageUrl === 'string' && parsed.data.shopperImageUrl.startsWith('https://')
-        ? parsed.data.shopperImageUrl
-        : null;
-      const garmentImageUrl = typeof parsed.data.garmentImageUrl === 'string' && parsed.data.garmentImageUrl.startsWith('https://')
-        ? parsed.data.garmentImageUrl
-        : null;
+      let shopperImageUrl = null;
+      let garmentImageUrl = null;
+      if (parsed.data.shopperImageUrl !== undefined && parsed.data.shopperImageUrl !== null && parsed.data.shopperImageUrl !== '') {
+        try {
+          shopperImageUrl = validatePublicHttpsImageUrl(parsed.data.shopperImageUrl);
+        } catch (err) {
+          writeJson(res, 400, { error: `shopperImageUrl invalid: ${err.message}` });
+          return;
+        }
+      }
+      if (parsed.data.garmentImageUrl !== undefined && parsed.data.garmentImageUrl !== null && parsed.data.garmentImageUrl !== '') {
+        try {
+          garmentImageUrl = validatePublicHttpsImageUrl(parsed.data.garmentImageUrl);
+        } catch (err) {
+          writeJson(res, 400, { error: `garmentImageUrl invalid: ${err.message}` });
+          return;
+        }
+      }
+
+      const headerKey = typeof req.headers['x-clothsy-key'] === 'string' ? req.headers['x-clothsy-key'] : null;
+      const apiKey = resolveClothsyKey(headerKey, env);
+      const isLiveDispatch = Boolean(apiKey && shopperImageUrl && garmentImageUrl);
+
+      const compositeRef = check.value.shopperRef
+        || (shopperImageUrl || garmentImageUrl ? `${shopperImageUrl || ''}|${garmentImageUrl || ''}` : 'atelier-model-01');
       const fit = await evaluateGarmentFit({
         ...check.value,
-        shopperRef: check.value.shopperRef || shopperImageUrl || 'atelier-model-01',
+        shopperRef: compositeRef,
       });
-      const cached = getIdempotencyCacheEntry(fit.idempotencyKey);
+
+      // Namespace live vs studio preview cache keys so zero-key preview never masks a live Clothsy call!
+      const cacheKey = `${isLiveDispatch ? 'live' : 'preview'}:${fit.idempotencyKey}`;
+      const cached = getIdempotencyCacheEntry(cacheKey);
       if (cached) {
         writeJson(res, 200, {
           ...cached,
@@ -341,11 +379,9 @@ export function createAppServer({ env = process.env, clothsyBaseUrl = CLOTHSY_DE
         return;
       }
 
-      const headerKey = typeof req.headers['x-clothsy-key'] === 'string' ? req.headers['x-clothsy-key'] : null;
-      const apiKey = resolveClothsyKey(headerKey, env);
-
       let jobPayload;
-      if (apiKey && shopperImageUrl && garmentImageUrl) {
+      let shouldCache = true;
+      if (isLiveDispatch) {
         try {
           const liveJob = await submitClothsyTryOn({
             apiKey,
@@ -366,6 +402,8 @@ export function createAppServer({ env = process.env, clothsyBaseUrl = CLOTHSY_DE
             creditsCharged: 1,
           };
         } catch (err) {
+          // Never cache transient upstream failures so subsequent retries can succeed cleanly!
+          shouldCache = false;
           jobPayload = {
             mode: 'studio_fallback',
             idempotencyKey: fit.idempotencyKey,
@@ -390,7 +428,7 @@ export function createAppServer({ env = process.env, clothsyBaseUrl = CLOTHSY_DE
         };
       }
 
-      setIdempotencyCacheEntry(fit.idempotencyKey, jobPayload);
+      if (shouldCache) setIdempotencyCacheEntry(cacheKey, jobPayload);
       writeJson(res, 200, { ...jobPayload, cacheHit: false, fit });
       return;
     }

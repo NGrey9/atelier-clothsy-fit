@@ -37,7 +37,9 @@ export async function computeIdempotencyKey({ shopperRef = 'atelier-model-01', g
 
 /** Sanitize and bound anthropometric shopper measurements (cm). */
 export function normalizeProfile(raw = {}) {
-  const pref = FIT_PREFERENCES[raw.fitPreference] ? raw.fitPreference : 'regular';
+  const pref = typeof raw.fitPreference === 'string' && Object.hasOwn(FIT_PREFERENCES, raw.fitPreference)
+    ? raw.fitPreference
+    : 'regular';
   return {
     heightCm: Math.round(clamp(raw.heightCm ?? 172, 148, 202)),
     chestCm: Number(clamp(raw.chestCm ?? 94, 74, 130).toFixed(1)),
