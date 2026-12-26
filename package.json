@@ -1,0 +1,16 @@
+{
+  "name": "atelier-clothsy-fit",
+  "version": "1.0.0",
+  "description": "AtelierV — Editorial AI Virtual Try-On, Biomimetic Fit-Confidence & Return-Risk Reduction Studio powered by Clothsy AI API v1 (HackTheFashion Global'26)",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server/http_server.mjs",
+    "dev": "node --watch server/http_server.mjs",
+    "test": "node --test tests/atelierv.test.mjs",
+    "verify:all": "node --test tests/atelierv.test.mjs"
+  }
+}
